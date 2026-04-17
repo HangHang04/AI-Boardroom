@@ -1,0 +1,19 @@
+{
+  "name": "@boardroom/game-core",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@boardroom/shared": "*"
+  },
+  "devDependencies": {
+    "vitest": "^2.1.3"
+  }
+}
+

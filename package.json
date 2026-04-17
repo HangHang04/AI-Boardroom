@@ -1,0 +1,19 @@
+{
+  "name": "ai-boardroom",
+  "version": "0.1.0",
+  "private": true,
+  "workspaces": [
+    "apps/*",
+    "packages/*"
+  ],
+  "scripts": {
+    "dev:web": "npm run dev -w @boardroom/web",
+    "dev:server": "npm run dev -w @boardroom/server",
+    "build": "npm run build -w @boardroom/server && npm run build -w @boardroom/web",
+    "test": "npm run test -w @boardroom/game-core"
+  },
+  "devDependencies": {
+    "typescript": "^5.6.3"
+  }
+}
+
