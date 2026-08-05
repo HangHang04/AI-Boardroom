@@ -1,74 +1,61 @@
 # AI Boardroom
 
-首版是一个可运行的 `12 人镜隐迷踪` Web 对局原型，包含：
+一款本地优先的安卓文字狼人杀。真人玩家与 11 名由 OpenAI 兼容 API 驱动的 AI，在 12 人标准局中完成发言、技能、投票和阵营对抗。
 
-- `apps/web`：React + Vite 房间/对局前端
-- `apps/server`：Fastify + Socket.IO 实时服务端
-- `packages/game-core`：纯 TypeScript 规则引擎
-- `packages/shared`：共享类型与 schema
-- `packages/ai-runtime`：AI provider 接口与脚本占位实现
+## 当前能力
 
-## 本地启动
+- 固定板子：4 狼人、4 平民、预言家、女巫、猎人、守卫
+- 报名与竞选发言分离，警长决定顺/逆时针并末置位发言
+- AI 夜间行动、发言、投票和结算自动推进，只在真人必须决策时暂停
+- 公开发言后支持技能反应；存活真人狼人白天可随时自爆
+- 投票完成后公开逐人票型与 1.5 票计票，并永久保存在历史中
+- 完整昼夜流程、警徽处理、遗言、猎人开枪、狼人自爆和屠边胜负
+- 纯 Dart 规则状态机，AI 只能提交经过引擎校验的结构化行动
+- 每个 AI 只收到该座位依法可见的身份、队友、私密结果和公开历史
+- OpenAI 兼容 `/chat/completions` 接口，支持多配置池、模型、温度、超时和 HTTP 本地模型开关
+- API Key 保存在 Android Keystore；配置、进行中对局和历史记录保存在本地 SQLite
+- 每次行动后自动存档，可退出后继续或主动放弃
+- 夜间安全投影不显示其他角色、行动者、内部阶段或完成进度
+- 暗夜议会黑金圆桌界面，竖屏优先
 
-```bash
-npm install
-npm run dev:server
-npm run dev:web
+## 开发环境
+
+- Flutter stable 3.44 或兼容版本
+- JDK 17
+- Android SDK 36
+
+```powershell
+flutter pub get
+flutter analyze
+flutter test
+flutter run
 ```
 
-- Web 默认地址：`http://localhost:3000`
-- Server 默认地址：`http://localhost:3001`
+构建可安装 release APK：
 
-## 已实现能力
-
-- 游客创建/加入房间，房间码联机
-- 固定 12 座位大厅
-- 房主切空位为 `AI 预留`
-- 房主修改局内参数：
-  - 白天讨论秒数
-  - 投票秒数
-  - 夜晚秒数
-  - 死亡后是否可发言
-  - 女巫首夜是否可自救
-- 警长竞选
-- 夜间行动：
-  - 狼人刀人
-  - 觉醒隐狼模仿
-  - 魔镜少女查具体身份
-  - 守卫守护
-  - 女巫救/毒
-- 白天讨论与放逐投票
-- 猎人死亡结算开枪
-- 服务端私密视图裁切
-- 断线重连后恢复个人视角
-
-## 当前规则口径
-
-- 角色固定：`4 平民 + 3 狼人 + 1 觉醒隐狼 + 魔镜少女 + 女巫 + 守卫 + 猎人`
-- 觉醒隐狼：
-  - 初始不参与狼队夜刀
-  - 可在夜间模仿一名玩家
-  - 模仿后当夜开始对魔镜显示为被模仿身份
-  - 继承技能从下一夜开始生效
-  - 阵营始终算狼人阵营
-- 守卫不能连续两夜守同一目标
-- 当前警长只保留身份标记，不做额外票权和移徽流程
-
-## 验证命令
-
-```bash
-npm test
-npx tsc -p apps/server/tsconfig.json --noEmit
-npx tsc -p apps/web/tsconfig.json --noEmit
-npx tsc -p packages/game-core/tsconfig.json --noEmit
-npm run build
+```powershell
+flutter build apk --release
 ```
 
-## 后续接 AI API 时需要你提供
+产物位于 `build/app/outputs/flutter-apk/app-release.apk`；可安装的试玩 APK 通过 GitHub Pre-release 附件提供，不提交进 Git 历史。
 
-- 模型服务类型
-- 调用方式：HTTP 或 SDK
-- 鉴权方式
-- 期望的输入/输出格式
+## API 配置
 
-然后把 provider 实现接到 `packages/ai-runtime` 即可，不需要重写规则引擎和房间流程。
+在应用的“AI 配置池”中填写：
+
+- Base URL，例如 `https://api.openai.com/v1`
+- API Key
+- 模型名称
+- 温度与超时时间
+
+应用会自动补全 `/chat/completions`。默认拒绝明文 HTTP；只有显式开启高级开关后，才能连接可信局域网中的本地模型。
+
+## 规则口径
+
+- 守卫可守自己，但不能连续两夜守同一目标
+- 同守同救仍然死亡
+- 女巫首夜可自救，同一夜不能同时使用解药和毒药
+- 猎人被毒死亡时不能开枪
+- 好人消灭全部狼人获胜；狼人使平民或神职任一边全部出局即获胜
+
+首版不包含真人联机、账户、云同步、语音、支付、平台统一 API 额度和 iOS。
