@@ -1,8 +1,8 @@
 import 'dart:async';
-import 'dart:math';
 
 import 'package:flutter/widgets.dart';
 
+import 'ai/ai_models.dart';
 import 'ai/openai_client.dart';
 import 'data/app_repository.dart';
 import 'game/game_engine.dart';
@@ -10,6 +10,7 @@ import 'game/models.dart';
 import 'game/projections.dart';
 
 typedef AutomationDelay = Future<void> Function(Duration duration);
+typedef AiDiagnosticSink = void Function(AiDecisionDiagnostic diagnostic);
 
 class AppController extends ChangeNotifier with WidgetsBindingObserver {
   AppController({
@@ -17,6 +18,7 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
     GameEngine? engine,
     OpenAiCompatibleClient? aiClient,
     AutomationDelay? delay,
+    this.diagnosticSink,
   }) : repository = repository ?? AppRepository(),
        engine = engine ?? GameEngine(),
        aiClient = aiClient ?? OpenAiCompatibleClient(),
@@ -28,7 +30,7 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
   final GameEngine engine;
   final OpenAiCompatibleClient aiClient;
   final AutomationDelay _delay;
-  final Random _random = Random();
+  final AiDiagnosticSink? diagnosticSink;
 
   List<ApiProfile> profiles = [];
   List<GameState> games = [];
@@ -300,8 +302,15 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
           }
           try {
             engine.submit(game, actor, command);
-          } catch (_) {
-            engine.submit(game, actor, _fallback(game, actor));
+          } catch (exception) {
+            final fallback = _fallback(game, actor);
+            _recordDiagnostic(
+              actor: actor,
+              profile: _profileFor(actor),
+              status: AiDecisionStatus.fallback,
+              reason: '规则引擎拒绝已校验行动：${exception.runtimeType}',
+            );
+            engine.submit(game, actor, fallback);
           }
           await _saveCurrent();
           notifyListeners();
@@ -333,35 +342,12 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
     automationStatus = '发言已通知，等待技能反应…';
     notifyListeners();
     final revision = window.revision;
-    final eligibleAi = window.eligibleSeats
-        .map(game.playerAt)
-        .whereType<PlayerState>()
-        .where((player) => !player.isHuman && player.alive)
-        .toList();
-    final decisionsFuture = Future.wait(
-      eligibleAi.map((actor) async {
-        try {
-          final command = await _decideWithRetry(
-            game,
-            actor,
-            timeoutSecondsOverride: 8,
-            attempts: 1,
-          );
-          return MapEntry(actor.seat, command);
-        } catch (_) {
-          return null;
-        }
-      }),
-    );
-    await Future.wait([_delay(const Duration(seconds: 3)), decisionsFuture]);
-    final decisions = await decisionsFuture;
+    await _delay(const Duration(seconds: 3));
     if (!_canApply(token, game, revision)) return;
-    engine.resolveReactionCommands(
+    engine.resolveReactionWindow(
       game,
       expectedRevision: revision,
-      commands: Map<int, GameCommand>.fromEntries(
-        decisions.whereType<MapEntry<int, GameCommand>>(),
-      ),
+      explodingSeats: const [],
     );
     await _saveCurrent();
     notifyListeners();
@@ -371,59 +357,121 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
     GameState game,
     PlayerState actor, {
     int? timeoutSecondsOverride,
-    int attempts = 2,
   }) async {
-    final profile = profiles
-        .where((profile) => profile.id == actor.profileId)
-        .firstOrNull;
-    if (profile == null) return _fallback(game, actor);
+    final profile = _profileFor(actor);
+    if (profile == null) {
+      _recordDiagnostic(
+        actor: actor,
+        status: AiDecisionStatus.fallback,
+        reason: '未找到该座位的 AI 配置',
+      );
+      return _fallback(game, actor);
+    }
     final key = await repository.readApiKey(profile.id);
+    final request = AiDecisionRequest(
+      actorSeat: actor.seat,
+      actorPersonality: actor.personality,
+      phase: game.phase,
+      visibleContext: engine.visibleContext(game, actor),
+    );
     Object? lastError;
-    for (var attempt = 0; attempt < attempts; attempt++) {
+    String? correction;
+    for (var attempt = 0; attempt < 2; attempt++) {
       try {
-        return await aiClient.decide(
+        final command = await aiClient.decide(
           profile: profile,
           apiKey: key,
-          actor: actor,
-          state: game,
-          visibleContext: engine.visibleContext(game, actor),
+          request: correction == null
+              ? request
+              : request.withCorrection(correction),
           timeoutSecondsOverride: timeoutSecondsOverride,
         );
+        final validation = engine.validateAiCommand(game, actor, command);
+        if (validation.isValid) {
+          _recordDiagnostic(
+            actor: actor,
+            profile: profile,
+            status: correction == null
+                ? AiDecisionStatus.accepted
+                : AiDecisionStatus.repaired,
+          );
+          return command;
+        }
+        correction = validation.message ?? '行动不合法';
+        lastError = correction;
+      } on FormatException catch (exception) {
+        correction = '模型返回的内容不是可解析的 JSON';
+        lastError = exception;
       } catch (exception) {
         lastError = exception;
+        if (attempt == 1) {
+          throw AiRequestException('${exception.runtimeType}: $exception');
+        }
       }
     }
-    throw AiRequestException('$lastError');
+    final fallback = _fallback(game, actor);
+    _recordDiagnostic(
+      actor: actor,
+      profile: profile,
+      status: AiDecisionStatus.fallback,
+      reason: correction ?? _safeDiagnosticReason(lastError),
+    );
+    return fallback;
   }
 
   GameCommand _fallback(GameState game, PlayerState actor) {
-    final targets = engine.legalTargets(game, actor);
-    final target = targets.isEmpty
-        ? null
-        : targets[_random.nextInt(targets.length)];
     return switch (game.phase) {
-      GamePhase.sheriffSignup => GameCommand(
-        choice: _random.nextBool() ? 'candidate' : 'skip',
-      ),
+      GamePhase.nightGuard ||
+      GamePhase.nightWolf ||
+      GamePhase.nightSeer ||
+      GamePhase.sheriffVote ||
+      GamePhase.dayVote ||
+      GamePhase.badgeTransfer => const GameCommand(),
+      GamePhase.sheriffSignup => const GameCommand(choice: 'skip'),
       GamePhase.sheriffCampaign => const GameCommand(
         text: '我会认真听取每个人的发言，再给出判断。',
       ),
-      GamePhase.speechOrderChoice => GameCommand(
-        choice: _random.nextBool() ? 'clockwise' : 'counterClockwise',
-      ),
+      GamePhase.speechOrderChoice => const GameCommand(choice: 'clockwise'),
       GamePhase.dayDiscussion => const GameCommand(
         text: '目前信息还不充分，我会重点关注前后逻辑不一致的发言。',
       ),
-      GamePhase.lastWords => GameCommand(
-        text: '请结合投票和今天的发言继续判断。',
-        targetSeat: actor.role == Role.hunter && actor.deathCause != 'poison'
-            ? target
-            : null,
-      ),
+      GamePhase.lastWords => const GameCommand(text: '请结合投票和今天的发言继续判断。'),
       GamePhase.nightWitch => const GameCommand(choice: 'pass'),
-      _ => GameCommand(targetSeat: target, choice: 'pass'),
+      _ => const GameCommand(),
     };
   }
+
+  ApiProfile? _profileFor(PlayerState actor) =>
+      profiles.where((profile) => profile.id == actor.profileId).firstOrNull;
+
+  void _recordDiagnostic({
+    required PlayerState actor,
+    required AiDecisionStatus status,
+    ApiProfile? profile,
+    String? reason,
+  }) {
+    final diagnostic = AiDecisionDiagnostic(
+      seat: actor.seat,
+      phase: currentGame?.phase ?? GamePhase.abandoned,
+      profileName: profile?.name ?? '未配置',
+      model: profile?.model ?? '未配置',
+      status: status,
+      reason: reason,
+    );
+    final sink = diagnosticSink;
+    if (sink != null) {
+      sink(diagnostic);
+    } else {
+      debugPrint('[AI decision] $diagnostic');
+    }
+  }
+
+  String _safeDiagnosticReason(Object? error) => switch (error) {
+    null => '未知错误',
+    FormatException _ => '模型返回的内容不是可解析的 JSON',
+    AiRequestException value => value.message,
+    _ => error.runtimeType.toString(),
+  };
 
   String _daytimeStatus(GamePhase phase) => switch (phase) {
     GamePhase.sheriffSignup => 'AI 正在完成上警报名…',

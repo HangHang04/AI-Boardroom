@@ -139,9 +139,9 @@ void main() {
   });
 
   group('Speech reactions and explosion', () {
-    test('publishes speech before opening reactions for every living wolf', () {
+    test('publishes speech but only a human wolf may react with explosion', () {
       final engine = GameEngine(random: Random(6));
-      final state = _state();
+      final state = _state(humanSeat: 1, humanRole: Role.werewolf);
       state.phase = GamePhase.dayDiscussion;
       state.speechOrderPlan = SpeechOrderPlan(
         direction: SpeechDirection.clockwise,
@@ -154,7 +154,7 @@ void main() {
       expect(state.phase, GamePhase.postSpeechReaction);
       expect(state.logs.last.text, '公开发言');
       expect(state.reactionWindow!.event.speakerSeat, 1);
-      expect(state.reactionWindow!.eligibleSeats, [1, 2, 3, 4]);
+      expect(state.reactionWindow!.eligibleSeats, [1]);
       final revision = state.revision;
       expect(
         engine.resolveReactionWindow(
@@ -169,10 +169,10 @@ void main() {
     });
 
     test(
-      'explosion tears sheriff badge, starts night and rejects stale response',
+      'human explosion tears sheriff badge, starts night and rejects stale response',
       () {
         final engine = GameEngine(random: Random(7));
-        final state = _state();
+        final state = _state(humanSeat: 1, humanRole: Role.werewolf);
         state.phase = GamePhase.dayDiscussion;
         state.speechOrderPlan = SpeechOrderPlan(
           direction: SpeechDirection.clockwise,
@@ -217,8 +217,7 @@ void main() {
       ]);
       expect(engine.explode(state, 1), isTrue);
 
-      final history =
-          engine.visibleContext(state, state.playerAt(2)!)['history'] as List;
+      final history = engine.visibleContext(state, state.playerAt(2)!).history;
       final text = history.toString();
       expect(text, contains('公开推理'));
       expect(text, contains('1 号狼人自爆'));

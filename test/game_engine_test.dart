@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:math';
 
 import 'package:ai_boardroom/game/game_engine.dart';
@@ -50,10 +51,149 @@ void main() {
       ];
 
       final context = engine.visibleContext(state, state.human);
-      final history = context['history']! as List;
+      final history = context.history;
 
       expect(history.toString(), isNot(contains('另一个人的秘密')));
-      expect(context.containsKey('players'), isFalse);
+      expect(context.toJson().containsKey('players'), isFalse);
+    });
+
+    test('visible context keeps every seat private by construction', () {
+      final engine = GameEngine(random: Random(9));
+      final state = engine.createGame(humanSeat: 1, profileIds: const ['p1']);
+      state.phase = GamePhase.nightWolf;
+      state.guardTarget = 2;
+      state.wolfTarget = 3;
+      state.savedTarget = 4;
+      state.poisonTarget = 5;
+      state.seerTarget = 6;
+      state.logs = [
+        GameLog(
+          id: 'public',
+          text: '公开信息',
+          kind: 'system',
+          day: 1,
+          createdAt: DateTime(2026),
+        ),
+        for (final player in state.players)
+          GameLog(
+            id: 'secret-${player.seat}',
+            text: '仅${player.seat}号可见',
+            kind: 'private',
+            day: 1,
+            createdAt: DateTime(2026),
+            privateToSeat: player.seat,
+          ),
+      ];
+      final wolves = state.players.where(
+        (player) => player.role == Role.werewolf,
+      );
+      final firstWolf = wolves.first;
+      final target = state.players.firstWhere(
+        (player) => player.role != Role.werewolf,
+      );
+      state.voteMap = {firstWolf.seat: target.seat};
+
+      for (final viewer in state.players) {
+        final context = engine.visibleContext(state, viewer);
+        final encoded = jsonEncode(context.toJson());
+        expect(encoded, contains('仅${viewer.seat}号可见'));
+        for (final other in state.players.where((p) => p.seat != viewer.seat)) {
+          expect(encoded, isNot(contains('仅${other.seat}号可见')));
+        }
+        for (final hiddenKey in const [
+          'players',
+          'guardTarget',
+          'wolfTarget',
+          'savedTarget',
+          'poisonTarget',
+          'seerTarget',
+          'voteMap',
+          'pendingDeaths',
+        ]) {
+          expect(context.toJson().containsKey(hiddenKey), isFalse);
+        }
+        if (viewer.role == Role.werewolf) {
+          expect(context.wolfTeammates, isNot(contains(viewer.seat)));
+          expect(
+            context.wolfTeammates,
+            wolves
+                .where((player) => player.seat != viewer.seat)
+                .map((player) => player.seat)
+                .toList(),
+          );
+        } else {
+          expect(context.wolfTeammates, isNull);
+          expect(context.wolfTeamProposals, isNull);
+        }
+      }
+    });
+
+    test('wolves share only teammate night proposals', () {
+      final engine = GameEngine(random: Random(10));
+      final state = engine.createGame(humanSeat: 1, profileIds: const ['p1']);
+      final wolves = state.players
+          .where((player) => player.role == Role.werewolf)
+          .toList();
+      final target = state.players.firstWhere(
+        (player) => player.role != Role.werewolf,
+      );
+      state.phase = GamePhase.nightWolf;
+      state.voteMap = {wolves.first.seat: target.seat};
+
+      final teammateContext = engine.visibleContext(state, wolves[1]);
+      final townContext = engine.visibleContext(state, target);
+
+      expect(teammateContext.wolfTeamProposals, {
+        wolves.first.seat: target.seat,
+      });
+      expect(townContext.wolfTeamProposals, isNull);
+      expect(townContext.toJson().containsKey('wolfTeamProposals'), isFalse);
+    });
+
+    test('signup choices are omitted until signup is complete', () {
+      final engine = GameEngine(random: Random(11));
+      final state = engine.createGame(humanSeat: 1, profileIds: const ['p1']);
+      state.phase = GamePhase.sheriffSignup;
+      state.playerAt(2)!.candidate = true;
+
+      final duringSignup = engine.visibleContext(state, state.playerAt(3)!);
+      expect(duringSignup.candidateSeats, isNull);
+      expect(duringSignup.toJson().containsKey('candidateSeats'), isFalse);
+
+      state.phase = GamePhase.sheriffCampaign;
+      final afterSignup = engine.visibleContext(state, state.playerAt(2)!);
+      expect(afterSignup.candidateSeats, [2]);
+    });
+
+    test('AI command validation rejects illegal targets and choices', () {
+      final engine = GameEngine(random: Random(12));
+      final state = engine.createGame(humanSeat: 1, profileIds: const ['p1']);
+      state.phase = GamePhase.sheriffSignup;
+      state.actorCursor = 1;
+      final actor = state.playerAt(2)!;
+
+      expect(
+        engine
+            .validateAiCommand(
+              state,
+              actor,
+              const GameCommand(choice: 'explode'),
+            )
+            .isValid,
+        isFalse,
+      );
+
+      state.phase = GamePhase.dayVote;
+      expect(
+        engine
+            .validateAiCommand(state, actor, const GameCommand(targetSeat: 99))
+            .isValid,
+        isFalse,
+      );
+      expect(
+        engine.validateAiCommand(state, actor, const GameCommand()).isValid,
+        isTrue,
+      );
     });
 
     test('guard cannot protect the previous target on consecutive nights', () {

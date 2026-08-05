@@ -1,5 +1,6 @@
 import 'dart:math';
 
+import '../ai/ai_models.dart';
 import 'models.dart';
 
 class GameCommand {
@@ -7,6 +8,18 @@ class GameCommand {
   final String? text;
   final int? targetSeat;
   final String? choice;
+}
+
+class CommandValidationResult {
+  const CommandValidationResult._(this.isValid, this.message);
+
+  const CommandValidationResult.valid() : this._(true, null);
+
+  const CommandValidationResult.invalid(String message)
+    : this._(false, message);
+
+  final bool isValid;
+  final String? message;
 }
 
 abstract interface class ReactionHandler {
@@ -35,7 +48,11 @@ class WolfExplosionReaction implements ReactionHandler {
     GameState state,
     PlayerState actor,
     SpeechPublishedEvent event,
-  ) => actor.alive && actor.role == Role.werewolf && state.isDaytime;
+  ) =>
+      actor.isHuman &&
+      actor.alive &&
+      actor.role == Role.werewolf &&
+      state.isDaytime;
 
   @override
   bool accepts(GameCommand command) => command.choice == 'explode';
@@ -213,6 +230,81 @@ class GameEngine {
         state.alivePlayers.map((player) => player.seat).toList(),
       GamePhase.badgeTransfer => otherAlive,
       _ => const [],
+    };
+  }
+
+  CommandValidationResult validateAiCommand(
+    GameState state,
+    PlayerState actor,
+    GameCommand command,
+  ) {
+    if (actor.isHuman) {
+      return const CommandValidationResult.invalid('AI 校验不能用于真人玩家');
+    }
+    if (currentActor(state)?.seat != actor.seat) {
+      return const CommandValidationResult.invalid('当前不是该 AI 的行动轮次');
+    }
+    final targets = legalTargets(state, actor);
+    if (command.targetSeat != null && !targets.contains(command.targetSeat)) {
+      return CommandValidationResult.invalid(
+        'targetSeat=${command.targetSeat} 不在 legalTargets 中',
+      );
+    }
+    final hasText = command.text?.trim().isNotEmpty ?? false;
+    final hasChoice = command.choice != null;
+    final hasTarget = command.targetSeat != null;
+
+    return switch (state.phase) {
+      GamePhase.nightGuard || GamePhase.nightWolf || GamePhase.nightSeer =>
+        hasText || hasChoice
+            ? const CommandValidationResult.invalid('该阶段只允许 targetSeat')
+            : const CommandValidationResult.valid(),
+      GamePhase.nightWitch => _validateAiWitchCommand(
+        state,
+        actor,
+        command,
+        hasText: hasText,
+        hasTarget: hasTarget,
+      ),
+      GamePhase.sheriffSignup =>
+        hasText ||
+                hasTarget ||
+                !const {'candidate', 'skip'}.contains(command.choice)
+            ? const CommandValidationResult.invalid(
+                '上警报名只允许 choice=candidate 或 skip',
+              )
+            : const CommandValidationResult.valid(),
+      GamePhase.sheriffCampaign || GamePhase.dayDiscussion =>
+        !hasText || hasChoice || hasTarget
+            ? const CommandValidationResult.invalid('公开发言只允许非空 text')
+            : const CommandValidationResult.valid(),
+      GamePhase.sheriffVote || GamePhase.dayVote =>
+        hasText || hasChoice
+            ? const CommandValidationResult.invalid('投票只允许 targetSeat')
+            : const CommandValidationResult.valid(),
+      GamePhase.speechOrderChoice =>
+        hasText ||
+                hasTarget ||
+                !const {
+                  'clockwise',
+                  'counterClockwise',
+                }.contains(command.choice)
+            ? const CommandValidationResult.invalid(
+                '发言方向只允许 clockwise 或 counterClockwise',
+              )
+            : const CommandValidationResult.valid(),
+      GamePhase.lastWords => _validateAiLastWordsCommand(
+        actor,
+        command,
+        targets,
+        hasText: hasText,
+        hasChoice: hasChoice,
+      ),
+      GamePhase.badgeTransfer =>
+        hasText || hasChoice
+            ? const CommandValidationResult.invalid('警徽处理只允许 targetSeat')
+            : const CommandValidationResult.valid(),
+      _ => const CommandValidationResult.invalid('当前阶段不接受 AI 行动'),
     };
   }
 
@@ -463,7 +555,7 @@ class GameEngine {
     _touch(state);
   }
 
-  Map<String, Object?> visibleContext(GameState state, PlayerState viewer) {
+  AiVisibleContext visibleContext(GameState state, PlayerState viewer) {
     final visibleLogs = state.logs
         .where(
           (log) =>
@@ -478,39 +570,106 @@ class GameEngine {
           },
         )
         .toList();
-    return {
-      'yourSeat': viewer.seat,
-      'yourRole': viewer.role.label,
-      'phase': state.phase.label,
-      'day': state.day,
-      'night': state.night,
-      'aliveSeats': state.alivePlayers.map((player) => player.seat).toList(),
-      'candidateSeats': state.alivePlayers
-          .where((player) => player.candidate)
+    final wolfTeammates = viewer.role == Role.werewolf
+        ? state.players
+              .where(
+                (player) =>
+                    player.role == Role.werewolf && player.seat != viewer.seat,
+              )
+              .map((player) => player.seat)
+              .toList()
+        : null;
+    final wolfTeamProposals =
+        viewer.role == Role.werewolf && state.phase == GamePhase.nightWolf
+        ? <int, int?>{
+            for (final entry in state.voteMap.entries)
+              if (wolfTeammates!.contains(entry.key)) entry.key: entry.value,
+          }
+        : null;
+    return AiVisibleContext(
+      yourSeat: viewer.seat,
+      yourRole: viewer.role.label,
+      phase: state.phase,
+      day: state.day,
+      night: state.night,
+      aliveSeats: state.alivePlayers.map((player) => player.seat).toList(),
+      deadSeats: state.players
+          .where((player) => !player.alive)
           .map((player) => player.seat)
           .toList(),
-      'sheriffSeat': state.players
+      candidateSeats: state.phase == GamePhase.sheriffSignup
+          ? null
+          : state.alivePlayers
+                .where((player) => player.candidate)
+                .map((player) => player.seat)
+                .toList(),
+      sheriffSeat: state.players
           .where((player) => player.sheriff)
           .map((player) => player.seat)
           .firstOrNull,
-      if (viewer.role == Role.werewolf)
-        'wolfTeammates': state.players
-            .where((player) => player.role == Role.werewolf)
-            .map((player) => player.seat)
-            .toList(),
-      if (state.speechOrderPlan != null)
-        'speechOrder': state.speechOrderPlan!.orderedSeats,
-      if (state.reactionWindow != null)
-        'latestSpeechSeat': state.reactionWindow!.event.speakerSeat,
-      if (state.reactionWindow != null)
-        'availableReactions': eligibleReactions(
-          state,
-          viewer,
-          state.reactionWindow!.event,
-        ).map((kind) => kind.name).toList(),
-      'history': visibleLogs,
-      'legalTargets': legalTargets(state, viewer),
-    };
+      speechOrder: state.speechOrderPlan?.orderedSeats,
+      wolfTeammates: wolfTeammates,
+      wolfTeamProposals: wolfTeamProposals,
+      history: visibleLogs,
+      legalTargets: currentActor(state)?.seat == viewer.seat
+          ? legalTargets(state, viewer)
+          : const [],
+    );
+  }
+
+  CommandValidationResult _validateAiWitchCommand(
+    GameState state,
+    PlayerState actor,
+    GameCommand command, {
+    required bool hasText,
+    required bool hasTarget,
+  }) {
+    if (hasText || !const {'heal', 'poison', 'pass'}.contains(command.choice)) {
+      return const CommandValidationResult.invalid(
+        '女巫 choice 只允许 heal、poison 或 pass',
+      );
+    }
+    if (command.choice == 'pass') {
+      return hasTarget
+          ? const CommandValidationResult.invalid('pass 时 targetSeat 必须为 null')
+          : const CommandValidationResult.valid();
+    }
+    if (command.choice == 'heal') {
+      if (hasTarget) {
+        return const CommandValidationResult.invalid(
+          'heal 时 targetSeat 必须为 null',
+        );
+      }
+      if (state.wolfTarget == null || state.witchHealUsed) {
+        return const CommandValidationResult.invalid('当前不能使用解药');
+      }
+      if (state.wolfTarget == actor.seat && state.night > 1) {
+        return const CommandValidationResult.invalid('女巫只有首夜可以自救');
+      }
+      return const CommandValidationResult.valid();
+    }
+    if (!hasTarget || state.witchPoisonUsed) {
+      return const CommandValidationResult.invalid('使用毒药需要合法目标且毒药尚未使用');
+    }
+    return const CommandValidationResult.valid();
+  }
+
+  CommandValidationResult _validateAiLastWordsCommand(
+    PlayerState actor,
+    GameCommand command,
+    List<int> targets, {
+    required bool hasText,
+    required bool hasChoice,
+  }) {
+    if (!hasText || hasChoice) {
+      return const CommandValidationResult.invalid('遗言需要非空 text，且不允许 choice');
+    }
+    final canShoot = actor.role == Role.hunter && actor.deathCause != 'poison';
+    if (command.targetSeat != null &&
+        (!canShoot || !targets.contains(command.targetSeat))) {
+      return const CommandValidationResult.invalid('当前不能选择猎人开枪目标');
+    }
+    return const CommandValidationResult.valid();
   }
 
   void _submitWitch(GameState state, PlayerState actor, GameCommand command) {
