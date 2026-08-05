@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:math';
 
+import 'package:ai_boardroom/ai/ai_models.dart';
 import 'package:ai_boardroom/ai/openai_client.dart';
 import 'package:ai_boardroom/app_controller.dart';
 import 'package:ai_boardroom/data/app_repository.dart';
@@ -53,10 +54,11 @@ void main() {
       );
       final threeSecondGate = Completer<void>();
       final delays = <Duration>[];
+      final ai = _FakeAi();
       final controller = _controller(
         state,
         _MemoryRepository(),
-        _FakeAi(),
+        ai,
         delay: (duration) {
           delays.add(duration);
           return duration == const Duration(seconds: 3)
@@ -70,6 +72,8 @@ void main() {
 
       expect(state.phase, GamePhase.postSpeechReaction);
       expect(state.logs.last.kind, 'speech');
+      expect(ai.phases, [GamePhase.dayDiscussion]);
+      expect(ai.phases, isNot(contains(GamePhase.postSpeechReaction)));
       threeSecondGate.complete();
       await _waitUntil(() => controller.currentActor?.isHuman == true);
       expect(controller.currentActor!.seat, 5);
@@ -137,6 +141,65 @@ void main() {
     expect(controller.automationRunning, isFalse);
     controller.dispose();
   });
+
+  test('repairs an invalid AI target once before applying it', () async {
+    final state = _state();
+    state.phase = GamePhase.dayVote;
+    state.actorCursor = 3;
+    final diagnostics = <AiDecisionDiagnostic>[];
+    final ai = _FakeAi(
+      responses: const [
+        GameCommand(targetSeat: 99),
+        GameCommand(targetSeat: 1),
+      ],
+    );
+    final controller = _controller(
+      state,
+      _MemoryRepository(),
+      ai,
+      diagnosticSink: diagnostics.add,
+    );
+
+    controller.setGameScreenActive(true);
+    await _waitUntil(() => controller.currentActor?.isHuman == true);
+
+    expect(ai.requests, hasLength(2));
+    expect(ai.requests.last.correction, contains('legalTargets'));
+    expect(state.voteMap[4], 1);
+    expect(diagnostics.last.status, AiDecisionStatus.repaired);
+    controller.pauseAutomation();
+    controller.dispose();
+  });
+
+  test('uses a deterministic fallback after two malformed responses', () async {
+    final state = _state();
+    state.phase = GamePhase.dayVote;
+    state.actorCursor = 3;
+    final diagnostics = <AiDecisionDiagnostic>[];
+    final ai = _FakeAi(
+      responses: [
+        const FormatException('raw response one'),
+        const FormatException('raw response two'),
+      ],
+    );
+    final controller = _controller(
+      state,
+      _MemoryRepository(),
+      ai,
+      diagnosticSink: diagnostics.add,
+    );
+
+    controller.setGameScreenActive(true);
+    await _waitUntil(() => controller.currentActor?.isHuman == true);
+
+    expect(ai.requests, hasLength(2));
+    expect(state.voteMap[4], isNull);
+    expect(diagnostics.last.status, AiDecisionStatus.fallback);
+    expect(diagnostics.last.reason, '模型返回的内容不是可解析的 JSON');
+    expect(diagnostics.last.toString(), isNot(contains('raw response')));
+    controller.pauseAutomation();
+    controller.dispose();
+  });
 }
 
 AppController _controller(
@@ -144,12 +207,14 @@ AppController _controller(
   _MemoryRepository repository,
   _FakeAi ai, {
   AutomationDelay? delay,
+  AiDiagnosticSink? diagnosticSink,
 }) {
   final controller = AppController(
     repository: repository,
     engine: GameEngine(random: Random(12)),
     aiClient: ai,
     delay: delay ?? (_) => Future.value(),
+    diagnosticSink: diagnosticSink,
   );
   controller.profiles = const [
     ApiProfile(
@@ -178,29 +243,35 @@ class _MemoryRepository extends AppRepository {
 }
 
 class _FakeAi extends OpenAiCompatibleClient {
-  _FakeAi({this.blockNext});
+  _FakeAi({this.blockNext, List<Object>? responses})
+    : responses = List<Object>.of(responses ?? const []);
 
   Completer<GameCommand>? blockNext;
+  final List<Object> responses;
   final List<GamePhase> phases = [];
+  final List<AiDecisionRequest> requests = [];
 
   @override
   Future<GameCommand> decide({
     required ApiProfile profile,
     required String apiKey,
-    required PlayerState actor,
-    required GameState state,
-    required Map<String, Object?> visibleContext,
+    required AiDecisionRequest request,
     int? timeoutSecondsOverride,
   }) async {
-    phases.add(state.phase);
+    phases.add(request.phase);
+    requests.add(request);
     final blocked = blockNext;
     if (blocked != null) {
       blockNext = null;
       return blocked.future;
     }
-    final targets =
-        (visibleContext['legalTargets'] as List?)?.cast<int>() ?? const [];
-    return switch (state.phase) {
+    if (responses.isNotEmpty) {
+      final response = responses.removeAt(0);
+      if (response is GameCommand) return response;
+      throw response;
+    }
+    final targets = request.visibleContext.legalTargets;
+    return switch (request.phase) {
       GamePhase.nightGuard ||
       GamePhase.nightWolf ||
       GamePhase.nightSeer => GameCommand(targetSeat: targets.firstOrNull),
@@ -211,8 +282,8 @@ class _FakeAi extends OpenAiCompatibleClient {
       GamePhase.sheriffVote ||
       GamePhase.dayVote => GameCommand(targetSeat: targets.firstOrNull),
       GamePhase.speechOrderChoice => const GameCommand(choice: 'clockwise'),
-      GamePhase.postSpeechReaction => const GameCommand(choice: 'pass'),
-      _ => const GameCommand(choice: 'pass'),
+      GamePhase.lastWords => const GameCommand(text: '这是测试遗言。'),
+      _ => const GameCommand(),
     };
   }
 }

@@ -3,6 +3,7 @@ import 'dart:convert';
 
 import 'package:http/http.dart' as http;
 
+import 'ai_models.dart';
 import '../game/game_engine.dart';
 import '../game/models.dart';
 
@@ -15,13 +16,10 @@ class OpenAiCompatibleClient {
   Future<GameCommand> decide({
     required ApiProfile profile,
     required String apiKey,
-    required PlayerState actor,
-    required GameState state,
-    required Map<String, Object?> visibleContext,
+    required AiDecisionRequest request,
     int? timeoutSecondsOverride,
   }) async {
     final uri = _endpoint(profile);
-    final instruction = _instruction(state, actor);
     final response = await _client
         .post(
           uri,
@@ -29,21 +27,9 @@ class OpenAiCompatibleClient {
             'Content-Type': 'application/json',
             'Authorization': 'Bearer $apiKey',
           },
-          body: jsonEncode({
-            'model': profile.model,
-            'temperature': profile.temperature,
-            'messages': [
-              {
-                'role': 'system',
-                'content':
-                    '你正在参加一局中文狼人杀。你是 ${actor.seat} 号，性格：${actor.personality}。只依据提供的可见信息决策，不得假设隐藏身份。不要输出思维过程，只输出一个 JSON 对象。',
-              },
-              {
-                'role': 'user',
-                'content': '$instruction\n可见信息：${jsonEncode(visibleContext)}',
-              },
-            ],
-          }),
+          body: jsonEncode(
+            buildRequestBody(profile: profile, request: request),
+          ),
         )
         .timeout(
           Duration(seconds: timeoutSecondsOverride ?? profile.timeoutSeconds),
@@ -62,6 +48,38 @@ class OpenAiCompatibleClient {
     );
     final content = message['content'] as String? ?? '';
     return parseCommand(content);
+  }
+
+  Map<String, Object?> buildRequestBody({
+    required ApiProfile profile,
+    required AiDecisionRequest request,
+  }) {
+    final roleGoal = request.visibleContext.yourRole == '狼人'
+        ? '你的目标是与狼人队友配合，通过发言、夜间行动和投票达成狼人胜利条件。'
+        : '你的目标是依据公开发言和自己的合法私密信息找出狼人，避免把推测说成已知事实。';
+    final correction = request.correction == null
+        ? ''
+        : '上次输出不合法：${request.correction}。请只修正 JSON，不要解释。\n';
+    return {
+      'model': profile.model,
+      'temperature': profile.temperature,
+      'messages': [
+        {
+          'role': 'system',
+          'content':
+              '你正在参加一局中文 12 人狼人杀，固定板子为 4 狼人、4 平民、预言家、女巫、猎人、守卫。'
+              '你是 ${request.actorSeat} 号，身份是 ${request.visibleContext.yourRole}，性格：${request.actorPersonality}。'
+              '$roleGoal 只能依据提供的可见信息决策，不得假设或声称知道隐藏身份。'
+              '不要输出思维过程、Markdown 或额外字段，只输出一个 JSON 对象。',
+        },
+        {
+          'role': 'user',
+          'content':
+              '$correction${_instruction(request.phase)}\n'
+              '可见信息：${jsonEncode(request.visibleContext.toJson())}',
+        },
+      ],
+    };
   }
 
   Future<void> testConnection(ApiProfile profile, String apiKey) async {
@@ -95,13 +113,34 @@ class OpenAiCompatibleClient {
     if (start < 0 || end <= start) {
       throw const FormatException('AI 返回内容不是 JSON');
     }
-    final json =
-        jsonDecode(cleaned.substring(start, end + 1)) as Map<String, Object?>;
-    return GameCommand(
-      text: json['text'] as String?,
-      targetSeat: (json['targetSeat'] as num?)?.toInt(),
-      choice: json['choice'] as String?,
-    );
+    try {
+      final decoded = jsonDecode(cleaned.substring(start, end + 1));
+      if (decoded is! Map) {
+        throw const FormatException('AI 返回的 JSON 不是对象');
+      }
+      final json = Map<String, Object?>.from(decoded);
+      final text = json['text'];
+      final targetSeat = json['targetSeat'];
+      final choice = json['choice'];
+      if (text != null && text is! String) {
+        throw const FormatException('text 必须是字符串');
+      }
+      if (targetSeat != null && targetSeat is! num) {
+        throw const FormatException('targetSeat 必须是数字或 null');
+      }
+      if (choice != null && choice is! String) {
+        throw const FormatException('choice 必须是字符串');
+      }
+      return GameCommand(
+        text: text as String?,
+        targetSeat: (targetSeat as num?)?.toInt(),
+        choice: choice as String?,
+      );
+    } on FormatException {
+      rethrow;
+    } catch (_) {
+      throw const FormatException('AI 返回的 JSON 结构不合法');
+    }
   }
 
   Uri _endpoint(ApiProfile profile) {
@@ -116,29 +155,28 @@ class OpenAiCompatibleClient {
     return uri;
   }
 
-  String _instruction(GameState state, PlayerState actor) {
-    final schema =
-        '{"text":"公开发言或遗言","targetSeat":数字或null,"choice":"candidate|skip|heal|poison|pass|clockwise|counterClockwise|explode"}';
-    return switch (state.phase) {
-      GamePhase.nightGuard => '选择合法守护目标，targetSeat 可为 null。输出 $schema',
-      GamePhase.nightWolf => '与狼队目标一致地选择袭击目标。输出 $schema',
+  String _instruction(GamePhase phase) {
+    return switch (phase) {
+      GamePhase.nightGuard => '选择合法守护目标，也可空守。只输出 {"targetSeat":数字或null}。',
+      GamePhase.nightWolf =>
+        '参考 wolfTeamProposals 与狼队统一袭击目标，也可放弃。只输出 {"targetSeat":数字或null}。',
       GamePhase.nightWitch =>
-        'choice 只能是 heal、poison 或 pass；使用毒药时给 targetSeat。输出 $schema',
-      GamePhase.nightSeer => '选择一名合法玩家查验。输出 $schema',
+        '决定使用解药、毒药或不用药；只有毒人时填写目标。只输出 {"choice":"heal|poison|pass","targetSeat":数字或null}。',
+      GamePhase.nightSeer => '选择合法查验目标，也可放弃。只输出 {"targetSeat":数字或null}。',
       GamePhase.sheriffSignup =>
-        '只决定是否报名上警，不要发表竞选演说；choice 为 candidate 或 skip。输出 $schema',
-      GamePhase.sheriffCampaign => '你已报名上警，请作 30 到 100 个中文字符的竞选发言。输出 $schema',
-      GamePhase.sheriffVote ||
-      GamePhase.dayVote => '根据公开信息选择合法投票目标，也可弃票。输出 $schema',
+        '只决定是否报名上警，不要演说。只输出 {"choice":"candidate|skip"}。',
+      GamePhase.sheriffCampaign => '作 30 到 100 个中文字符的竞选发言。只输出 {"text":"发言"}。',
+      GamePhase.sheriffVote || GamePhase.dayVote =>
+        '根据公开信息选择 legalTargets 中的投票目标，也可弃票。只输出 {"targetSeat":数字或null}。',
       GamePhase.dayDiscussion =>
-        '用 30 到 100 个中文字符公开发言，避免复述规则。此调用只负责发言，不要在这里自爆。输出 $schema',
+        '用 30 到 100 个中文字符公开发言；区分公开事实与个人推测，不要复述规则。只输出 {"text":"发言"}。',
       GamePhase.speechOrderChoice =>
-        '你是警长，选择 clockwise 或 counterClockwise 决定发言方向。输出 $schema',
-      GamePhase.postSpeechReaction =>
-        '刚刚有一段公开发言结束。若你是存活狼人，可根据目前所有可见信息选择 choice=explode 自爆，否则 choice=pass。不要发表新发言。输出 $schema',
-      GamePhase.lastWords => '给出简短遗言；若你是可开枪猎人，可选择合法 targetSeat。输出 $schema',
-      GamePhase.badgeTransfer => '选择警徽移交目标，或 targetSeat=null 撕毁。输出 $schema',
-      _ => '提交合法行动。输出 $schema',
+        '选择发言方向。只输出 {"choice":"clockwise|counterClockwise"}。',
+      GamePhase.lastWords =>
+        '给出简短遗言；只有可开枪猎人才填写合法目标。只输出 {"text":"遗言","targetSeat":数字或null}。',
+      GamePhase.badgeTransfer =>
+        '选择合法的警徽移交目标，或用 null 撕毁。只输出 {"targetSeat":数字或null}。',
+      _ => '当前阶段不应请求 AI 行动。只输出 {}。',
     };
   }
 }
